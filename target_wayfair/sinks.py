@@ -24,6 +24,7 @@ class ProductsSink(WayfairSink):
 
         {
             "productId": "<your internal SKU / reference>",
+            "label": "<optional Plytix product label for process logs>",
             "classId": "<Wayfair taxonomyCategoryId, e.g. '12' for Beds>",
             "attributes": [
                 {
@@ -174,7 +175,7 @@ class ProductsSink(WayfairSink):
         except Exception as e:
             self.logger.exception(f"Preprocess record error {str(e)}")
             self.update_state(
-                self._build_record_error_state(
+                self._product_error_state(
                     e,
                     record=record,
                     external_id=external_id,
@@ -356,6 +357,7 @@ class ProductsSink(WayfairSink):
                 "success": True,
                 "hash": item["record_hash"],
                 "id": record["productId"],
+                **self._bookmark_label(record),
             }
             if item.get("external_id"):
                 state["externalId"] = item["external_id"]
@@ -376,6 +378,12 @@ class ProductsSink(WayfairSink):
         self._variant_batch = []
         self._variant_group_key = None
 
+    @staticmethod
+    def _bookmark_label(record: dict) -> dict:
+        """Optional Plytix label for Hotglue exportDetails / process logs."""
+        label = record.get("label")
+        return {"label": str(label)} if label not in (None, "") else {}
+
     def _product_error_state(
         self,
         error: Exception,
@@ -385,13 +393,18 @@ class ProductsSink(WayfairSink):
         record_hash: str | None = None,
     ) -> dict:
         """Failed bookmark with ``id`` set to ``productId`` (Products stream convention)."""
+        identifiers = {}
+        product_id = record.get("productId")
+        if product_id not in (None, ""):
+            identifiers["id"] = str(product_id)
         state = self._build_record_error_state(
             error,
             record=record,
             external_id=external_id,
             record_hash=record_hash,
-            identifiers={"id": str(record["productId"])},
+            identifiers=identifiers,
         )
+        state.update(self._bookmark_label(record))
         return state
 
     def _submit_single_record(
@@ -421,7 +434,11 @@ class ProductsSink(WayfairSink):
         if success:
             self.logger.info(f"{self.name} processed id: {record_id}")
 
-        state = {"success": success, "hash": record_hash}
+        state = {
+            "success": success,
+            "hash": record_hash,
+            **self._bookmark_label(record),
+        }
         if record_id:
             state["id"] = record_id
         if external_id:
