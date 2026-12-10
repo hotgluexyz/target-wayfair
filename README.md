@@ -78,11 +78,11 @@ Catalog requests use production `https://api.wayfair.io/v1/product-catalog-api/g
 
 | Stream | Description |
 |---|---|
-| `Products` | Creates product listings in the Wayfair Product Catalog via `productAddition.submitV2` |
+| `Products` | Creates product listings and updates existing catalog items and images |
 
 ### Record format
 
-Records are passed through directly to the Wayfair API without a fixed field mapping, keeping the target flexible for any product category.
+Records use Wayfair attribute IDs so the target can work with any product category.
 
 ```json
 {
@@ -100,21 +100,30 @@ Records are passed through directly to the Wayfair API without a fixed field map
 
 `marketContext` is optional; it defaults to the config values (or `en-US / UNITED_STATES / WAYFAIR`) when omitted.
 
+`productId` is the Singer/Hotglue record key (for example, your Plytix SKU). The target looks up the product by `core::supplierPartNumber` when provided, or by `productId` otherwise.
+
+### Addition
+
+The target uses `productAddition.submitV2` only when the catalog lookup confirms there is no matching supplier part number. It sends standalone products one at a time and uses GraphQL variables to avoid inline query size limits.
+
+In the Wayfair request, `productId` must match the supplier part number used for the lookup. The target also sets attribute `1` (Wayfair's class name) from the taxonomy based on `classId`, overwriting any value supplied for that attribute. `jobContext` is optional for standalone products.
+
+The target polls `productAddition.submissionsV2` until every row is terminal and matches the results to Singer records by supplier part number. Failed validation marks the record's bookmark as failed with Wayfair's error messages. Warnings appear in the log without blocking processing.
+
+### Update
+
+When the target finds a matching part in the requested market, it uses the catalog item's class and sends updates for one product at a time.
+
+- **Name and attributes:** `updateMarketSpecificCatalogItems` sends `core::productName` as `itemName`, along with changed, editable taxonomy attributes. The target logs fields it skips because `canEdit` is not allowed. Supply the full intended value list for each multi-select field you change. Omitted fields are left alone, and this mutation does not update group-level copy.
+- **Images:** `updateCatalogItemsMedia` uploads or associates the public URLs supplied as `media::imageValue`. The target does not delete omitted images.
+
+The target polls `statusOfUpdateRequest` and logs which properties Wayfair `applied` or `validated`, even if the same request also reports errors. A clean validation-only result counts as `success` without incrementing `updated`. If any requested change fails, the record counts as failed and its bookmark contains a structured error.
+
 ### Variant groups
 
-SKUs with `variantGrouping::variantType` of `Primary Variant` or `Non-Primary Variant` and the same `variantGrouping::groupReferenceId` are submitted together in one `productAddition.submitV2` call. The Singer stream must list each variant group **contiguously** (all members of group A, then group B, and so on). Standalone products (`Not Variant`, or no group reference) are submitted one record at a time.
+List each variant group **contiguously** in the Singer stream. Group members share a `variantGrouping::groupReferenceId` and have a `variantGrouping::variantType` of `Primary Variant` or `Non-Primary Variant`. Products marked `Not Variant` or without a group reference are treated as standalone products.
 
-`submitV2` uses GraphQL **variables** for the request body (avoids inline query size limits on large batches).
-
-`jobContext` on records is optional for standalone products; the target does not use chunked `hasMoreProducts` for variant bundling.
-
-`productId` is the Singer/hotglue record key (e.g. your Plytix SKU). Wayfair's `submitV2` mutation also sends a top-level `productId`, which must match the catalog's supplier part number. When `core::supplierPartNumber` is present in `attributes`, the target uses that value as the Wayfair `productId`. Changing only the attribute while leaving the record `productId` as an older SKU will not bypass Wayfair duplicate-part-number validation.
-
-Attribute `1` is Wayfair's class name (e.g. `"Beds"` for `classId` `"12"`). The target always sets it from the class taxonomy based on `classId`, overwriting any value sent in `attributes` — you only need to send `classId` on the root record.
-
-`productAddition.submitV2` creates **new** catalog items only. If a supplier part number already exists in your Wayfair catalog (including from earlier test exports), you must use the catalog update APIs instead of re-submitting it as a new product.
-
-After each submission the target polls `productAddition.submissionsV2` until every row in the batch is terminal. Poll results are matched to Singer records by `supplierPartNumber` (or `core::supplierPartNumber`). If a row's `validationStatus` is `FAILED`, that record's bookmark is marked failed with Wayfair flaw messages. Warnings are logged but do not block processing.
+The target batches new members of a group into one `productAddition.submitV2` request without chunking via `hasMoreProducts`. Existing members are updated individually and do not split the pending batch for their group.
 
 ---
 

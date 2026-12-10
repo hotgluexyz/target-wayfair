@@ -1,4 +1,5 @@
 import json
+import math
 import time
 
 import requests
@@ -9,7 +10,7 @@ from hotglue_singer_sdk.plugin_base import PluginBase
 from hotglue_singer_sdk.target_sdk.client import HotglueSink
 
 from target_wayfair.auth import WayfairAuth
-from target_wayfair.export_errors import general_export_error
+from target_wayfair.export_errors import general_export_error, structured_export_error
 from target_wayfair.submission_batch import (
     index_submission_rows_by_supplier_part,
     raise_for_failed_status_row,
@@ -21,6 +22,15 @@ LOGGER = singer.get_logger()
 DEFAULT_CATALOG_API_BASE = "https://api.wayfair.io"
 SANDBOX_CATALOG_API_BASE = "https://api.wayfair.io/sandbox"
 CATALOG_GRAPHQL_PATH = "/v1/product-catalog-api/graphql"
+
+CATALOG_COUNTRIES = {"US": "UNITED_STATES", "GB": "UNITED_KINGDOM", "CA": "CANADA", "DE": "GERMANY"}
+CATALOG_BRANDS = {
+    "WF": "WAYFAIR",
+    "PG": "PERIGOLD",
+    "BL": "BIRCHLANE",
+    "JM": "JOSS_AND_MAIN",
+    "AM": "ALLMODERN",
+}
 
 GRAPHQL_URL = f"{DEFAULT_CATALOG_API_BASE}{CATALOG_GRAPHQL_PATH}"
 
@@ -88,11 +98,12 @@ class WayfairSink(HotglueSink):
         return response.json()
 
     def resolve_market_context(self, record: dict) -> dict:
-        """Return the record's marketContext, falling back to config / defaults."""
-        return record.get("marketContext") or {
-            "locale": self.config.get("locale", "en-US"),
-            "country": self.config.get("country", "UNITED_STATES"),
-            "brand": self.config.get("brand", "WAYFAIR"),
+        """Fill missing market fields with the same defaults used for create submissions."""
+        market = record.get("marketContext") or self.config
+        return {
+            "locale": market.get("locale", "en-US"),
+            "country": market.get("country", "UNITED_STATES"),
+            "brand": market.get("brand", "WAYFAIR"),
         }
 
     _ATTRIBUTE_FIELDS = """
@@ -428,6 +439,7 @@ query GetTaxonomyAttributesByFilter {{
 
     @staticmethod
     def _datatype_issue(value: str, datatype: str | None) -> str | None:
+        """Reject malformed numbers and non-finite decimal values."""
         if datatype == "BOOLEAN" and value.lower() not in {
             "true",
             "false",
@@ -444,7 +456,8 @@ query GetTaxonomyAttributesByFilter {{
                 return f"value {value!r} is not an integer"
         if datatype == "DECIMAL":
             try:
-                float(value.strip())
+                if not math.isfinite(float(value.strip())):
+                    return f"value {value!r} is not a finite decimal number"
             except (TypeError, ValueError):
                 return f"value {value!r} is not a decimal number"
         return None
@@ -551,6 +564,124 @@ query GetTaxonomyAttributesByFilter {{
                 f"Wayfair submission {request_id} returned no productAdditionStatus rows"
             )
         return rows[0]
+
+    def find_catalog_item(self, part_number: str, market_context: dict) -> dict | None:
+        """Look up an exact supplier part number and select its requested market."""
+        query = """
+        query ($part: String!, $market: MarketContextInput!) {
+          supplierCatalogItems(input: {paginationOptions: {page: 1, pageSize: 30},
+                                       filter: {supplierPartNumbers: [$part]}}) {
+            ... on SupplierCatalogItems {
+              catalogItems {
+                supplierPartNumber
+                ...ItemFields
+                salesChannels(marketContextInput: $market) { ...ItemFields }
+              }
+            }
+            ... on SupplierCatalogItemsError {
+              httpError { code message }
+              internalError { code message }
+            }
+          }
+        }
+        fragment ItemFields on CatalogItem {
+          class { classId }
+          marketContext { locale country brand }
+          attributes {
+            attribute { attributeId }
+            chosenAttributeValues { value }
+            permission { canEdit { isAllowed } }
+          }
+        }
+        """
+        result = self._graphql(query, {"part": part_number, "market": market_context})
+        catalog = (result.get("data") or {}).get("supplierCatalogItems") or {}
+        if "catalogItems" not in catalog:
+            raise FatalAPIError(f"Wayfair catalog lookup failed for {part_number}: {catalog}")
+        for item in catalog["catalogItems"]:
+            if item["supplierPartNumber"] != part_number:
+                continue
+            for channel in [item, *item["salesChannels"]]:
+                market = channel["marketContext"]
+                if (
+                    market["locale"] == market_context["locale"]
+                    and CATALOG_COUNTRIES.get(market["country"], market["country"])
+                    == market_context["country"]
+                    and CATALOG_BRANDS.get(market["brand"], market["brand"]) == market_context["brand"]
+                ):
+                    return channel
+            raise general_export_error(
+                f"No matching catalog market for existing part {part_number}"
+            )
+        return None
+
+    def update_catalog_item(
+        self, operation: str, input_type: str, payload: dict, expected: set[str]
+    ) -> str:
+        """Log Wayfair's confirmations before reporting success or raising a structured error."""
+        query = f"""
+        mutation ($input: {input_type}!) {{
+          updateCatalogEntitiesMutations {{ {operation}(input: $input) {{ requestId }} }}
+        }}
+        """
+        supplier = str(self.config["supplier_id"])
+        body = self._graphql(
+            query, {"input": {"supplierId": supplier, "validateOnly": False, **payload}}
+        )
+        part = payload["catalogItemsToUpdate"][0]["supplierPartNumber"]
+        mutations = (body.get("data") or {}).get("updateCatalogEntitiesMutations") or {}
+        request_id = (mutations.get(operation) or {}).get("requestId")
+        if not request_id:
+            raise FatalAPIError(f"Wayfair {operation} returned no request ID for {part}")
+        LOGGER.info("Submitted Wayfair %s for %s: requestId=%s", operation, part, request_id)
+        query = """
+        query ($input: StatusOfUpdateRequestInput!) {
+          statusOfUpdateRequest(input: $input) {
+            status validationOnly
+            problems { code title detail catalogEntityProperty catalogEntityPropertyId }
+            successfulUpdates { catalogEntityProperty }
+          }
+        }
+        """
+        for _ in range(POLL_MAX_ATTEMPTS):
+            body = self._graphql(
+                query, {"input": {"supplierId": supplier, "requestId": request_id}}
+            )
+            status = body["data"]["statusOfUpdateRequest"]
+            if status["status"] in {"PENDING", "IN_PROGRESS"}:
+                time.sleep(POLL_SLEEP_SECONDS)
+                continue
+            errors: dict[str, list[str]] = {}
+            for problem in status["problems"] or []:
+                key = problem.get("catalogEntityPropertyId") or {
+                    "ITEM_MEDIA": "media::imageValue",
+                    "ITEM_NAME": "core::productName",
+                }.get(problem.get("catalogEntityProperty"), "_general")
+                errors.setdefault(key, []).append(
+                    f"{problem['code']}: {problem.get('detail') or problem.get('title')} (requestId={request_id})"
+                )
+            confirmed = {
+                update["catalogEntityProperty"] for update in status["successfulUpdates"] or []
+            }
+            if not errors and (status["status"] != "COMPLETED" or not expected <= confirmed):
+                errors["_general"] = [
+                    f"Wayfair {operation} ended {status['status']} without confirming {sorted(expected - confirmed)} "
+                    f"(requestId={request_id})"
+                ]
+            outcome = "validated" if status["validationOnly"] else "applied"
+            if confirmed:
+                LOGGER.info(
+                    "Wayfair %s %s %s for %s: requestId=%s",
+                    operation,
+                    outcome,
+                    sorted(confirmed),
+                    part,
+                    request_id,
+                )
+            if errors:
+                raise structured_export_error(errors)
+            return outcome
+        raise RetriableAPIError(f"Wayfair {operation} did not finish (requestId={request_id})")
 
     def poll_submission_statuses(self, request_id: str) -> list[dict]:
         """Poll submissionsV2 until every row is terminal; return all status rows."""
