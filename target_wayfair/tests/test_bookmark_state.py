@@ -201,8 +201,9 @@ def test_update_failure_logs_confirmed_changes(sink, monkeypatch, caplog, failur
     assert sink.latest_state["summary"]["Products"]["fail"] == 1
 
 
-def test_catalog_update_ignores_old_hashes_and_keeps_new_variants_together(sink, monkeypatch):
-    """An existing group member still updates while its new siblings share a create request."""
+@pytest.mark.parametrize("second_new_variant", [True, False])
+def test_catalog_update_and_variant_additions(sink, monkeypatch, second_new_variant):
+    """Existing members update without counting toward the minimum for additions."""
 
     def record(sku, name, variant_type):
         """Build a record in the same contiguous variant group."""
@@ -243,17 +244,24 @@ def test_catalog_update_ignores_old_hashes_and_keeps_new_variants_together(sink,
         oak,
         record("existing", "Walnut", "Non-Primary Variant"),
         oak,
-        record("new-secondary", "C", "Non-Primary Variant"),
     ]:
         sink.process_record(product, {})
+    if second_new_variant:
+        sink.process_record(record("new-secondary", "C", "Non-Primary Variant"), {})
     sink.clean_up()
-    assert writes == ["Oak", "Walnut", "Oak", ["new-primary", "new-secondary"]]
-    assert sink.latest_state["summary"]["Products"] == {
-        "success": 2,
-        "fail": 0,
-        "existing": 0,
-        "updated": 3,
-    }
+    summary = sink.latest_state["summary"]["Products"]
+    assert summary["updated"] == 3
+    assert summary["existing"] == 0
+    if second_new_variant:
+        assert writes == ["Oak", "Walnut", "Oak", ["new-primary", "new-secondary"]]
+        assert (summary["success"], summary["fail"]) == (2, 0)
+    else:
+        assert writes == ["Oak", "Walnut", "Oak"]
+        assert (summary["success"], summary["fail"]) == (0, 1)
+        bookmark = next(
+            row for row in sink.latest_state["bookmarks"]["Products"] if row["id"] == "new-primary"
+        )
+        assert "at least 2 new variant SKUs" in bookmark["error"]
 
 
 def test_partial_market_matches_birch_lane_channel(sink, monkeypatch):

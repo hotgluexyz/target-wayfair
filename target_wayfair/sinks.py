@@ -391,16 +391,11 @@ class ProductsSink(WayfairSink):
         # Clear before API call so a failed clean_up cannot submit the same SKUs twice.
         self._clear_variant_buffer()
         records = [item["record"] for item in batch]
-        LOGGER.info(
-            "Submitting variant group %s with %d SKU(s)",
-            group_key,
-            len(records),
-        )
-
         if len(records) < 2:
             err = general_export_error(
-                f"Wayfair requires at least 2 variant SKUs in the same export."
-                f"Group {group_key} must include at least 2 SKUs, listed consecutively in the payload."
+                f"Wayfair requires at least 2 new variant SKUs in the same addition request. "
+                f"Group {group_key} has only 1 new SKU. Existing catalog SKUs are updated "
+                f"separately and cannot count toward the minimum."
             )
             for item in batch:
                 self.update_state(
@@ -414,6 +409,7 @@ class ProductsSink(WayfairSink):
                 )
             return
 
+        LOGGER.info("Submitting variant group %s with %d SKU(s)", group_key, len(records))
         try:
             request_id, statuses = self.submit_records(records)
         except Exception as e:

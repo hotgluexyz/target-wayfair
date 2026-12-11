@@ -123,7 +123,7 @@ The target polls `statusOfUpdateRequest` and logs which properties Wayfair `appl
 
 List each variant group **contiguously** in the Singer stream. Group members share a `variantGrouping::groupReferenceId` and have a `variantGrouping::variantType` of `Primary Variant` or `Non-Primary Variant`. Products marked `Not Variant` or without a group reference are treated as standalone products.
 
-The target batches new members of a group into one `productAddition.submitV2` request without chunking via `hasMoreProducts`. Existing members are updated individually and do not split the pending batch for their group.
+The target batches new members of a group into one `productAddition.submitV2` request without chunking via `hasMoreProducts`. Wayfair requires at least two parts in a grouped addition request. Existing members are updated individually and do not count toward that minimum or split the pending batch for their group.
 
 ---
 
