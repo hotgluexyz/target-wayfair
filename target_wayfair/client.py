@@ -23,6 +23,7 @@ DEFAULT_CATALOG_API_BASE = "https://api.wayfair.io"
 SANDBOX_CATALOG_API_BASE = "https://api.wayfair.io/sandbox"
 CATALOG_GRAPHQL_PATH = "/v1/product-catalog-api/graphql"
 
+# Catalog Read returns short codes; translate them to match the requested market enums.
 CATALOG_COUNTRIES = {"US": "UNITED_STATES", "GB": "UNITED_KINGDOM", "CA": "CANADA", "DE": "GERMANY"}
 CATALOG_BRANDS = {
     "WF": "WAYFAIR",
@@ -618,7 +619,12 @@ query GetTaxonomyAttributesByFilter {{
     def update_catalog_item(
         self, operation: str, input_type: str, payload: dict, expected: set[str]
     ) -> str:
-        """Log Wayfair's confirmations before reporting success or raising a structured error."""
+        """Submit a catalog update and poll until Wayfair finishes processing it.
+
+        Return "applied" or "validated" once Wayfair confirms all expected properties.
+        Log any confirmations even if the result has errors. Raise on a missing request ID,
+        a failed or incomplete result, or a polling timeout.
+        """
         query = f"""
         mutation ($input: {input_type}!) {{
           updateCatalogEntitiesMutations {{ {operation}(input: $input) {{ requestId }} }}

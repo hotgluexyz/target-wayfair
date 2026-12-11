@@ -255,6 +255,7 @@ class ProductsSink(WayfairSink):
                     "Wayfair %s: not sending attribute %s (canEdit is not allowed)", part, key
                 )
                 continue
+            # Fetch the catalog item's taxonomy only after finding an editable change.
             if specs is None:
                 class_id = (catalog_item.get("class") or {}).get("classId")
                 if not class_id:
@@ -264,6 +265,7 @@ class ProductsSink(WayfairSink):
             if spec is None:
                 errors[key] = ["Attribute is not in the Wayfair taxonomy for this class and market"]
                 continue
+            # The input can join choices with semicolons; Wayfair needs the full list.
             if (spec.get("valueFormat") or {}).get("datatype") == "MULTI_CHOICE":
                 proposed = [
                     option.strip() for value in proposed for option in value.split(";") if option.strip()
@@ -297,6 +299,7 @@ class ProductsSink(WayfairSink):
                 )
             values.setdefault(str(key), []).append(str(value))
 
+        # Name and images arrive as attributes but are not taxonomy updates.
         names = values.pop("core::productName", [])
         name = names[0].strip() if names else ""
         if names and (len(names) != 1 or not name):
@@ -319,6 +322,7 @@ class ProductsSink(WayfairSink):
                 {"media::imageValue": ["Expected a public HTTP(S) image URL"]}
             )
 
+        # The supplier part number identifies the item; it is not a field to change.
         values.pop("core::supplierPartNumber", None)
         updates = self._taxonomy_updates(values, catalog_item, market, part)
         patch = {"supplierPartNumber": part}
@@ -343,6 +347,7 @@ class ProductsSink(WayfairSink):
                     expected,
                 ),
             )
+        # Media is global, so it needs a separate request without a market context.
         if images:
             outcomes.append(
                 self.update_catalog_item(
