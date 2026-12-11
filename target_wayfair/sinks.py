@@ -1,3 +1,5 @@
+from urllib.parse import urlsplit
+
 import singer
 from hotglue_singer_sdk.exceptions import FatalAPIError
 
@@ -136,25 +138,11 @@ class ProductsSink(WayfairSink):
         return record
 
     def process_record(self, record: dict, context: dict) -> None:
-        """Process one Singer RECORD (override of ``HotglueSink.process_record``).
-
-        The SDK calls ``upsert_record`` on every record as soon as it passes
-        preprocess and dedup checks. Wayfair variant listings need at least two
-        SKUs in the same ``submitV2``, so we cannot upsert immediately for
-        Primary / Non-Primary rows.
-
-        Flow: run the same prepare path as the SDK, then either buffer variant
-        SKUs (contiguous ``groupReferenceId``) or flush the buffer and submit.
-        Standalone products use ``_submit_single_record`` (SDK upsert + bookmark).
-        A trailing variant group is flushed from ``clean_up`` at end of stream.
-        """
-        # --- HotglueSink.process_record (unchanged semantics) -----------------
+        """Update catalog matches individually and buffer only new variant SKUs."""
         if not self.latest_state:
             self.init_state()
 
-        snapshot_field_values = context.pop(
-            self.TARGET_STATE_FIELD_VALUES_CONTEXT_KEY, None
-        )
+        snapshot_field_values = context.pop(self.TARGET_STATE_FIELD_VALUES_CONTEXT_KEY, None)
         if snapshot_field_values is None and self._target_state_fields:
             snapshot_field_values = self.capture_target_state_field_values(record)
         external_id = None
@@ -168,7 +156,17 @@ class ProductsSink(WayfairSink):
                     external_id_key.lower(), None
                 )
 
-            record = self.preprocess_record(record, context)
+            if not record.get("productId") or not isinstance(record.get("attributes"), list):
+                raise general_export_error(
+                    "Wayfair Products requires a productId and an attributes list"
+                )
+            if any(not isinstance(attribute, dict) for attribute in record["attributes"]):
+                raise general_export_error("Wayfair Products attributes must be objects")
+            catalog_item = self.find_catalog_item(
+                self.resolve_submission_product_id(record), self.resolve_market_context(record)
+            )
+            if catalog_item is None:
+                record = self.preprocess_record(record, context)
 
             if record and external_id:
                 record[self._target.EXTERNAL_ID_KEY] = external_id
@@ -186,18 +184,14 @@ class ProductsSink(WayfairSink):
 
         record_hash = self.build_record_hash(record)
 
-        if record_hash in self.processed_hashes:
-            self.logger.info(
-                f"Record of type {self.name} already exists with hash: {record_hash}"
-            )
+        if catalog_item is None and record_hash in self.processed_hashes:
+            self.logger.info(f"Record of type {self.name} already exists with hash: {record_hash}")
             return
 
-        existing_state = self.get_existing_state(record_hash)
+        existing_state = self.get_existing_state(record_hash) if catalog_item is None else None
 
         if self.name in self.allows_externalid:
-            external_id = record.get(external_id_key) or record.get(
-                external_id_key.lower()
-            )
+            external_id = record.get(external_id_key) or record.get(external_id_key.lower())
         else:
             external_id = record.pop(external_id_key, None) or record.pop(
                 external_id_key.lower(), None
@@ -209,17 +203,13 @@ class ProductsSink(WayfairSink):
                 is_duplicate=True,
                 record=record,
             )
-        # --- End SDK prepare path; SDK would call upsert_record next. --------
-
-        # Custom: buffer variant SKUs; flush when group id changes or before standalone.
+        # Keep new variants together even when an existing member updates between them.
         grouping = parse_variant_group_ref(record)
-        if grouping:
-            if (
-                self._variant_group_key
-                and self._variant_group_key != grouping.group_reference_id
-            ):
-                self._flush_variant_batch()
-
+        if self._variant_group_key and (
+            grouping is None or self._variant_group_key != grouping.group_reference_id
+        ):
+            self._flush_variant_batch()
+        if grouping and catalog_item is None:
             self._variant_group_key = grouping.group_reference_id
             self._variant_batch.append(
                 {
@@ -235,15 +225,146 @@ class ProductsSink(WayfairSink):
                 grouping.group_reference_id,
                 len(self._variant_batch),
             )
-            return  # No upsert yet; wayfair call happens on flush / clean_up.
+            return
 
-        self._flush_variant_batch()
         self._submit_single_record(
             record,
             record_hash=record_hash,
             external_id=external_id,
             snapshot_field_values=snapshot_field_values,
+            catalog_item=catalog_item,
         )
+
+    def _taxonomy_updates(
+        self, values: dict, catalog_item: dict, market: dict, part: str
+    ) -> list[dict]:
+        """Build complete replacement values for changed, editable taxonomy attributes."""
+        current = {row["attribute"]["attributeId"]: row for row in catalog_item["attributes"]}
+        specs = None
+        updates = []
+        errors: dict[str, list[str]] = {}
+        for key, proposed in values.items():
+            row = current.get(key) or {}
+            saved = [
+                value for entry in row.get("chosenAttributeValues", []) for value in entry["value"]
+            ]
+            if proposed == saved:
+                continue
+            if not ((row.get("permission") or {}).get("canEdit") or {}).get("isAllowed"):
+                LOGGER.info(
+                    "Wayfair %s: not sending attribute %s (canEdit is not allowed)", part, key
+                )
+                continue
+            # Fetch the catalog item's taxonomy only after finding an editable change.
+            if specs is None:
+                class_id = (catalog_item.get("class") or {}).get("classId")
+                if not class_id:
+                    raise general_export_error(f"Wayfair catalog item {part} has no class ID")
+                specs = self.get_supported_attributes(class_id, market)
+            spec = specs.get(key)
+            if spec is None:
+                errors[key] = ["Attribute is not in the Wayfair taxonomy for this class and market"]
+                continue
+            # The input can join choices with semicolons; Wayfair needs the full list.
+            if (spec.get("valueFormat") or {}).get("datatype") == "MULTI_CHOICE":
+                proposed = [
+                    option.strip() for value in proposed for option in value.split(";") if option.strip()
+                ]
+            normalized = [str(self.normalize_attribute_value(value, spec)) for value in proposed]
+            if normalized == saved:
+                continue
+            issues = [
+                issue
+                for value in normalized
+                if (issue := self.describe_attribute_value_issue(key, value, spec))
+            ]
+            if issues or not normalized:
+                errors[key] = issues or ["Attribute has no values"]
+                continue
+            updates.append({"attributeId": key, "value": normalized})
+        if errors:
+            raise structured_export_error(errors)
+        return updates
+
+    def _update_existing_product(self, record: dict, catalog_item: dict) -> list[str]:
+        """Send item and image changes and report whether Wayfair applied them."""
+        part = self.resolve_submission_product_id(record)
+        market = self.resolve_market_context(record)
+        values: dict[str, list[str]] = {}
+        for attribute in record["attributes"]:
+            key, value = attribute.get("attributeId"), attribute.get("value")
+            if not key or not isinstance(value, (str, int, float)):
+                raise general_export_error(
+                    "Each update attribute requires an attributeId and a scalar value"
+                )
+            values.setdefault(str(key), []).append(str(value))
+
+        # Name and images arrive as attributes but are not taxonomy updates.
+        names = values.pop("core::productName", [])
+        name = names[0].strip() if names else ""
+        if names and (len(names) != 1 or not name):
+            raise structured_export_error(
+                {"core::productName": ["Expected one non-empty item name"]}
+            )
+        images = list(dict.fromkeys(values.pop("media::imageValue", [])))
+        for image in images:
+            try:
+                url = urlsplit(image)
+                if (
+                    url.scheme in {"http", "https"}
+                    and url.hostname
+                    and not any(c.isspace() for c in image)
+                ):
+                    continue
+            except ValueError:
+                pass
+            raise structured_export_error(
+                {"media::imageValue": ["Expected a public HTTP(S) image URL"]}
+            )
+
+        # The supplier part number identifies the item; it is not a field to change.
+        values.pop("core::supplierPartNumber", None)
+        updates = self._taxonomy_updates(values, catalog_item, market, part)
+        patch = {"supplierPartNumber": part}
+        expected = set()
+        if name:
+            patch["itemName"] = name
+            expected.add("ITEM_NAME")
+        if updates:
+            patch["attributes"] = {
+                "taxonomyCategoryId": catalog_item["class"]["classId"],
+                "ignoreWarnings": True,
+                "updates": updates,
+            }
+            expected.add("ITEM_TAXONOMY_ATTRIBUTES")
+        outcomes = []
+        if expected:
+            outcomes.append(
+                self.update_catalog_item(
+                    "updateMarketSpecificCatalogItems",
+                    "UpdateMarketSpecificCatalogItemsInput",
+                    {"marketContext": market, "catalogItemsToUpdate": [patch]},
+                    expected,
+                ),
+            )
+        # Media is global, so it needs a separate request without a market context.
+        if images:
+            outcomes.append(
+                self.update_catalog_item(
+                    "updateCatalogItemsMedia",
+                    "UpdateCatalogItemsMediaInput",
+                    {
+                        "catalogItemsToUpdate": [
+                            {"supplierPartNumber": part, "mediaUrl": image, "mediaType": "IMAGE"}
+                            for image in images
+                        ]
+                    },
+                    {"ITEM_MEDIA"},
+                ),
+            )
+        if not outcomes:
+            LOGGER.info("Wayfair %s: no editable changes to submit", part)
+        return outcomes
 
     def clean_up(self) -> None:
         """Flush a trailing variant group (SDK calls this at end of stdin)."""
@@ -275,16 +396,11 @@ class ProductsSink(WayfairSink):
         # Clear before API call so a failed clean_up cannot submit the same SKUs twice.
         self._clear_variant_buffer()
         records = [item["record"] for item in batch]
-        LOGGER.info(
-            "Submitting variant group %s with %d SKU(s)",
-            group_key,
-            len(records),
-        )
-
         if len(records) < 2:
             err = general_export_error(
-                f"Wayfair requires at least 2 variant SKUs in the same export."
-                f"Group {group_key} must include at least 2 SKUs, listed consecutively in the payload."
+                f"Wayfair requires at least 2 new variant SKUs in the same addition request. "
+                f"Group {group_key} has only 1 new SKU. Existing catalog SKUs are updated "
+                f"separately and cannot count toward the minimum."
             )
             for item in batch:
                 self.update_state(
@@ -298,6 +414,7 @@ class ProductsSink(WayfairSink):
                 )
             return
 
+        LOGGER.info("Submitting variant group %s with %d SKU(s)", group_key, len(records))
         try:
             request_id, statuses = self.submit_records(records)
         except Exception as e:
@@ -414,21 +531,26 @@ class ProductsSink(WayfairSink):
         record_hash: str,
         external_id,
         snapshot_field_values,
+        catalog_item: dict | None = None,
     ) -> None:
-        """Tail of ``HotglueSink.process_record``: ``upsert_record`` then ``update_state``."""
+        """Create or update one product and record its outcome in Singer state."""
+        outcomes = None
         try:
-            record_id, success, state_updates = self.upsert_record(record, {})
+            if catalog_item is None:
+                record_id, success, state_updates = self.upsert_record(record, {})
+            else:
+                outcomes = self._update_existing_product(record, catalog_item)
+                record_id, success = record["productId"], True
+                state_updates = {"is_updated": True} if "applied" in outcomes else {}
         except Exception as e:
             self.logger.exception(f"Upsert record error {str(e)}")
-            self.update_state(
-                self._product_error_state(
-                    e,
-                    record=record,
-                    external_id=external_id,
-                    record_hash=record_hash,
-                ),
+            state = self._product_error_state(
+                e,
                 record=record,
+                external_id=external_id,
+                record_hash=record_hash,
             )
+            self.update_state(state, record=record)
             return
 
         if success:
@@ -448,6 +570,7 @@ class ProductsSink(WayfairSink):
 
         self.update_state(
             state,
+            is_duplicate=outcomes == [],
             record=record,
             snapshot_field_values=snapshot_field_values,
         )
