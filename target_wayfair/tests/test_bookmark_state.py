@@ -94,6 +94,68 @@ def sink(tmp_path):
     )
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+def test_image_validation_waits_and_fails_only_affected_sku(sink, monkeypatch, grouped):
+    monkeypatch.setattr(sink, "find_catalog_item", lambda *_: None)
+    monkeypatch.setattr(sink, "preprocess_record", lambda record, _: record)
+    sleep = MagicMock()
+    monkeypatch.setattr("target_wayfair.client.time.sleep", sleep)
+    pending = {
+        "supplierPartNumber": "A",
+        "validationStatus": "DISPATCHED",
+        "submissionStatus": "VALIDATING",
+    }
+    valid = {
+        "supplierPartNumber": "B",
+        "validationStatus": "VALIDATED",
+        "submissionStatus": "COMPLETED",
+        "validationFlaws": [{"attributeId": "core::productName", "flawType": "WARNING"}],
+    }
+    failed = {
+        "supplierPartNumber": "A",
+        "validationStatus": "VALIDATED" if grouped else "FAILED",
+        "submissionStatus": "COMPLETED" if grouped else "VALIDATION_FAILED",
+        "validationFlaws": [
+            {
+                "attributeId": "media::imageValue",
+                "flawType": "WARNING" if grouped else "ERROR",
+                "flaw": "Unable to download",
+            }
+        ],
+    }
+    polls = iter([pending, failed])
+
+    def graphql(query, variables=None):
+        if "submitV2" in query:
+            return {"data": {"productAddition": {"submitV2": {"productAdditionRequestId": "job"}}}}
+        rows = [next(polls), valid] if grouped else [next(polls)]
+        return {"data": {"productAddition": {"submissionsV2": {"productAdditionStatus": rows}}}}
+
+    monkeypatch.setattr(sink, "_graphql", graphql)
+    for sku in ["A", "B"] if grouped else ["A"]:
+        attributes = [{"attributeId": "media::imageValue", "value": "https://example.com/a.png"}]
+        if grouped:
+            attributes.extend(
+                [
+                    {
+                        "attributeId": "variantGrouping::variantType",
+                        "value": "Primary Variant" if sku == "A" else "Non-Primary Variant",
+                    },
+                    {"attributeId": "variantGrouping::groupReferenceId", "value": "group"},
+                ]
+            )
+        for attr in attributes:
+            attr.update(parentRank=1, rank=1)
+        sink.process_record({"productId": sku, "classId": "12", "attributes": attributes}, {})
+    sink.clean_up()
+    sleep.assert_called_once()
+    summary = sink.latest_state["summary"]["Products"]
+    assert (summary["fail"], summary["success"]) == (1, int(grouped))
+    bookmark = next(row for row in sink.latest_state["bookmarks"]["Products"] if row["id"] == "A")
+    assert "media::imageValue" in bookmark["error"]
+    assert "Unable to download" in bookmark["error"]
+
+
 @pytest.mark.parametrize("failure", ["media", "name", "missing_request_id"])
 def test_update_failure_logs_confirmed_changes(sink, monkeypatch, caplog, failure):
     """Log confirmations while keeping the failed bookmark in the standard format."""

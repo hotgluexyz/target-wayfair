@@ -108,7 +108,7 @@ The target uses `productAddition.submitV2` only when the catalog lookup confirms
 
 In the Wayfair request, `productId` must match the supplier part number used for the lookup. The target also sets attribute `1` (Wayfair's class name) from the taxonomy based on `classId`, overwriting any value supplied for that attribute. `jobContext` is optional for standalone products.
 
-The target polls `productAddition.submissionsV2` until every row is terminal and matches the results to Singer records by supplier part number. Failed validation marks the record's bookmark as failed with Wayfair's error messages. Warnings appear in the log without blocking processing.
+The target polls `productAddition.submissionsV2` until every product finishes validation or fails submission. It matches results by supplier part number. Validation errors, submission failures and warnings on `media::imageValue` fail the affected record. Other warnings appear in the log. Success confirms validation and does not guarantee that the product is live.
 
 ### Update
 

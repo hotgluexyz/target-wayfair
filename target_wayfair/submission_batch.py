@@ -7,6 +7,7 @@ from target_wayfair.export_errors import structured_export_error
 
 VARIANT_TYPE_ATTRIBUTE = "variantGrouping::variantType"
 GROUP_REFERENCE_ATTRIBUTE = "variantGrouping::groupReferenceId"
+FAILED_SUBMISSION_STATUSES = {"VALIDATION_FAILED", "FAILED", "CANCELLED", "EXPIRED"}
 
 PRIMARY_VARIANT = "Primary Variant"
 NON_PRIMARY_VARIANT = "Non-Primary Variant"
@@ -56,15 +57,16 @@ def index_submission_rows_by_supplier_part(rows: list) -> dict[str, dict]:
 
 
 def submission_rows_terminal(rows: list[dict]) -> bool:
-    """Return True when every poll row has left PENDING / PROCESSING states."""
-    if not rows:
-        return False
-    for row in rows:
-        if row.get("validationStatus") == "PENDING":
-            return False
-        if row.get("submissionStatus") == "PROCESSING":
-            return False
-    return True
+    """Wait for every product to finish validation or fail submission."""
+    return bool(rows) and all(
+        row.get("validationStatus") == "FAILED"
+        or row.get("submissionStatus") in FAILED_SUBMISSION_STATUSES
+        or (
+            row.get("validationStatus") == "VALIDATED"
+            and row.get("submissionStatus") not in {"RECEIVING", "PROCESSING", "VALIDATING"}
+        )
+        for row in rows
+    )
 
 
 def attribute_errors_from_status_row(
@@ -76,20 +78,22 @@ def attribute_errors_from_status_row(
     attribute_errors: dict[str, list[str]] = {}
     flaws = row.get("validationFlaws") or []
     for flaw in flaws:
-        if flaw.get("flawType") != "ERROR":
-            continue
         attr_id = str(flaw.get("attributeId") or "_general")
+        image_warning = attr_id == "media::imageValue" and flaw.get("flawType") == "WARNING"
+        if flaw.get("flawType") != "ERROR" and not image_warning:
+            continue
         attribute_errors.setdefault(attr_id, []).append(format_flaw(flaw))
-    if row.get("validationStatus") == "FAILED" and not attribute_errors:
-        attribute_errors["_general"] = [
-            "Submission failed with no specific ERROR flaws listed"
-        ]
+    if not attribute_errors:
+        status = row.get("submissionStatus")
+        if status in FAILED_SUBMISSION_STATUSES:
+            attribute_errors["_general"] = [f"Wayfair submission ended with status {status}"]
+        elif row.get("validationStatus") == "FAILED":
+            attribute_errors["_general"] = ["Submission failed with no specific ERROR flaws listed"]
     return attribute_errors
 
 
 def raise_for_failed_status_row(row: dict, *, format_flaw: Callable) -> None:
     """Raise InvalidPayloadError when a poll row failed validation."""
-    if row.get("validationStatus") != "FAILED":
-        return
     errors = attribute_errors_from_status_row(row, format_flaw=format_flaw)
-    raise structured_export_error(errors)
+    if errors:
+        raise structured_export_error(errors)

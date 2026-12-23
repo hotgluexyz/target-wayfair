@@ -454,11 +454,11 @@ class ProductsSink(WayfairSink):
                 )
                 continue
 
-            if status_row.get("validationStatus") == "FAILED":
-                errors = attribute_errors_from_status_row(
-                    status_row,
-                    format_flaw=self.format_validation_flaw,
-                )
+            errors = attribute_errors_from_status_row(
+                status_row,
+                format_flaw=self.format_validation_flaw,
+            )
+            if errors:
                 self.update_state(
                     self._product_error_state(
                         structured_export_error(errors),

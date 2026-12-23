@@ -753,7 +753,7 @@ query GetTaxonomyAttributesByFilter {{
             return statuses
 
         raise RetriableAPIError(
-            f"Wayfair submission {request_id} stayed PROCESSING after "
+            f"Wayfair submission {request_id} did not finish validation after "
             f"{POLL_MAX_ATTEMPTS} attempts ({POLL_MAX_ATTEMPTS * POLL_SLEEP_SECONDS}s)",
         )
 
