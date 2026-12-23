@@ -1,11 +1,15 @@
 """Tests for multi-product submitV2 batch helpers (HGI-11642)."""
 
+import pytest
+from hotglue_etl_exceptions import InvalidPayloadError
+
 from target_wayfair.client import WayfairSink
 from target_wayfair.submission_batch import (
     GROUP_REFERENCE_ATTRIBUTE,
     PRIMARY_VARIANT,
     index_submission_rows_by_supplier_part,
     parse_variant_group_ref,
+    raise_for_failed_status_row,
     submission_rows_terminal,
 )
 
@@ -32,6 +36,14 @@ def test_submission_rows_terminal():
             {"validationStatus": "VALIDATED", "submissionStatus": "COMPLETED"},
         ]
     ) is True
+
+
+@pytest.mark.parametrize("status", ["VALIDATION_FAILED", "FAILED", "CANCELLED", "EXPIRED"])
+def test_submission_failure_ends_polling(status):
+    row = {"validationStatus": "DISPATCHED", "submissionStatus": status}
+    assert submission_rows_terminal([row])
+    with pytest.raises(InvalidPayloadError, match=status):
+        raise_for_failed_status_row(row, format_flaw=str)
 
 
 def test_parse_variant_group_ref_primary():
